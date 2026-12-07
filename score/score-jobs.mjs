@@ -17,8 +17,13 @@ import { SOURCES_WITH_DESCRIPTIONS, canFetchDescription, fetchDescription } from
 const GEMINI_MODEL = "gemini-3.5-flash-lite"; // same model as workday.mjs
 const BOARD_DAYS = 7;
 const ROWS_PER_PAGE = 1000; // Supabase returns at most 1000 rows per request
-const DESCRIPTION_RETRY_AFTER_MS = 6 * 60 * 60 * 1000; // a failed description fetch is tried again after 6 hours
+const DESCRIPTION_RETRY_AFTER_MS = 3 * 60 * 60 * 1000; // a failed description fetch is tried again after 3 hours
 const DESCRIPTION_FETCHES_AT_ONCE = 4;
+// Cloudflare (in front of Workday) answers bursts with 429, even through the relay; the 429'd ones get a
+// second, slower pass after a pause — the same as workday.mjs's end-of-run retry
+const RATE_LIMITED_PAUSE_MS = 90_000;
+const DELAY_BETWEEN_RATE_LIMITED_RETRIES_MS = 5000;
+const RATE_LIMITED_MAX_FAILURES_IN_A_ROW = 2;
 // The first run has a week of jobs to catch up on; 40 an hour spreads that over a few runs and keeps each run short
 const MAX_SCORES_PER_PERSON_PER_RUN = 40;
 const DELAY_BETWEEN_SCORES_MS = 4000; // the free tier allows ~15 requests a minute
@@ -91,28 +96,55 @@ async function fillMissingDescriptions(jobs) {
   console.log(`Descriptions: fetching ${jobsToFetch.length} (of ${jobs.length} Board jobs)`);
 
   let failedCount = 0;
+  // The description, or null after a failed fetch (logged here)
+  const tryFetchDescription = async (job) => {
+    try {
+      return { description: await fetchDescription(job) };
+    } catch (error) {
+      console.log(`  └─ ${job.source} · ${job.company} – ${job.title}: ${error.message}`);
+      return { description: null, isRateLimited: error.message.includes("HTTP 429") };
+    }
+  };
+  const saveDescription = async (job, description) => {
+    if (!description) failedCount += 1;
+    const { error } = await supabase
+      .from("jobs")
+      .update({ description, description_checked_at: new Date().toISOString() })
+      .eq("company", job.company)
+      .eq("job_id", job.job_id);
+    if (error) console.error(`Supabase description save failed (${job.company} – ${job.title}): ${error.message}`);
+    else job.description = description;
+  };
+
+  const rateLimitedJobs = [];
   let nextIndex = 0;
   // A few at a time: each worker takes the next job until none are left
   const fetchUntilDone = async () => {
     while (nextIndex < jobsToFetch.length) {
       const job = jobsToFetch[nextIndex++];
-      let description = null;
-      try {
-        description = await fetchDescription(job);
-      } catch (error) {
-        failedCount += 1;
-        console.log(`  └─ ${job.source} · ${job.company} – ${job.title}: ${error.message}`);
-      }
-      const { error } = await supabase
-        .from("jobs")
-        .update({ description, description_checked_at: new Date().toISOString() })
-        .eq("company", job.company)
-        .eq("job_id", job.job_id);
-      if (error) console.error(`Supabase description save failed (${job.company} – ${job.title}): ${error.message}`);
-      else job.description = description;
+      const { description, isRateLimited } = await tryFetchDescription(job);
+      if (isRateLimited) rateLimitedJobs.push(job); // saved after the second pass
+      else await saveDescription(job, description);
     }
   };
   await Promise.all(Array.from({ length: DESCRIPTION_FETCHES_AT_ONCE }, fetchUntilDone));
+
+  // Second pass for the 429'd ones: one at a time, after a pause. Stops once 2 in a row fail again (still blocked);
+  // the rest are saved as failed and tried again after DESCRIPTION_RETRY_AFTER_MS.
+  if (rateLimitedJobs.length) {
+    console.log(`Descriptions: retrying ${rateLimitedJobs.length} rate-limited after a ${RATE_LIMITED_PAUSE_MS / 1000}s pause`);
+    await delay(RATE_LIMITED_PAUSE_MS);
+    let failuresInARow = 0;
+    for (const [jobIndex, job] of rateLimitedJobs.entries()) {
+      let description = null;
+      if (failuresInARow < RATE_LIMITED_MAX_FAILURES_IN_A_ROW) {
+        if (jobIndex > 0) await delay(DELAY_BETWEEN_RATE_LIMITED_RETRIES_MS);
+        ({ description } = await tryFetchDescription(job));
+        failuresInARow = description ? 0 : failuresInARow + 1;
+      }
+      await saveDescription(job, description);
+    }
+  }
   if (jobsToFetch.length) console.log(`Descriptions: saved ${jobsToFetch.length - failedCount}, failed ${failedCount}`);
 }
 
