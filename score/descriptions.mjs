@@ -98,10 +98,19 @@ async function fetchSmartRecruitersPosting(slug, postingId) {
 }
 
 const DESCRIPTION_FETCHERS = {
-  // job_id is the job's path, e.g. "/job/Pune-India/Software-Engineer_R-123"; the API lives next to the list URL
+  // job_id is the job's path, e.g. "/job/Pune-India/Software-Engineer_R-123"; the API lives next to the list URL.
+  // Cloudflare challenges Node's default User-Agent, so it's sent like the careers page's own (as workday.mjs does)
   async workday(job) {
     const { url } = findCompany("workday", job.company);
-    const data = await fetchJson(url.replace(/\/jobs$/, "") + job.job_id);
+    const { origin, pathname } = new URL(url);
+    const data = await fetchJson(url.replace(/\/jobs$/, "") + job.job_id, {
+      headers: {
+        ...BROWSER_HEADERS,
+        "Accept-Language": "en-US",
+        Origin: origin,
+        Referer: `${origin}/${pathname.split("/")[4] ?? ""}`,
+      },
+    });
     return htmlToText(data.jobPostingInfo?.jobDescription);
   },
 
