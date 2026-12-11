@@ -7,7 +7,7 @@ import { callGemini, parseGeminiJson } from "../gemini.mjs";
 import { isSoftwareDomain, routeThroughWorkdayRelay } from "../ats-common.mjs";
 
 const JOB_SEARCH_CRITERIA =
-  "India (country-level location only) and software engineering / IT / technology job families";
+  "India location (pick the India country option; if there is none, pick every Indian city option) and software engineering / IT / technology job families";
 const GEMINI_MODEL_VERSION = "gemini-3.5-flash-lite";
 
 const MAX_POSTING_AGE_DAYS = 1;
@@ -126,10 +126,13 @@ function calculateDaysSincePosting(postedDateString = "") {
   return daysMatch ? Number(daysMatch[1]) : Infinity;
 }
 
+// Cities ("locations") are kept only when they look Indian: big companies list hundreds of cities,
+// and some (e.g. Capital One) have no country facet, only a city like "Bangalore, In"
 function flattenFacetTree(nodes, parentParameterName = null, flatList = []) {
   for (const node of nodes || []) {
     const parameterName = node.facetParameter || parentParameterName;
-    if (node.id && node.descriptor && parameterName !== "locations") {
+    const isNonIndiaCity = parameterName === "locations" && !INDIA_LOCATION_PATTERN.test(node.descriptor ?? "");
+    if (node.id && node.descriptor && !isNonIndiaCity) {
       flatList.push({
         parameterName,
         descriptorName: node.descriptor,
