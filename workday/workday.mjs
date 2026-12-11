@@ -136,7 +136,7 @@ function flattenFacetTree(nodes, parentParameterName = null, flatList = []) {
       flatList.push({
         parameterName,
         descriptorName: node.descriptor,
-        id: node.id,
+        id: node.id,  
       });
     }
     flattenFacetTree(node.values, parameterName, flatList);
