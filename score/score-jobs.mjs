@@ -7,6 +7,7 @@
 //   2. Fetch the description of every one that doesn't have one yet → jobs.description
 //   3. For each person with a resume and a key: score the jobs they have no score for yet, newest first → job_scores
 //   4. Telegram: ping the jobs that scored PING_MIN_SCORE or more (the scrapers leave scorable jobs to this step)
+//   5. Tally: how many Board jobs have a score, and which were missed (only this: node score/score-jobs.mjs --tally)
 import { pathToFileURL } from "node:url";
 import { delay } from "../ats-common.mjs";
 import { callGemini, parseGeminiJson } from "../gemini.mjs";
@@ -365,14 +366,46 @@ async function alertWellMatchedJobs(boardJobs, scoringStartedAt) {
   await sendScoredJobAlerts(jobsToPing);
 }
 
+// ---- 5. Tally ----
+
+/** Logs, per person, what share of the Board jobs has a score, and why the rest don't. Reads only, changes nothing. */
+async function logScoringTally(boardJobs) {
+  const people = await loadPeopleToScoreFor();
+  if (people.length === 0 || boardJobs.length === 0) return;
+  const scoredJobKeys = await loadScoredJobKeys(people);
+
+  console.log(`\n=== SCORING TALLY (${boardJobs.length} Board jobs, last ${BOARD_DAYS} days) ===`);
+  for (const { person } of people) {
+    const missedJobs = boardJobs.filter(
+      (job) => !scoredJobKeys.has(`${person}|${makeJobKey(job.company, job.job_id)}`),
+    );
+    const scoredCount = boardJobs.length - missedJobs.length;
+    const noDescriptionCount = missedJobs.filter((job) => !job.description).length;
+    const scoredPercent = ((100 * scoredCount) / boardJobs.length).toFixed(1);
+    console.log(
+      `${person}: scored ${scoredCount}/${boardJobs.length} (${scoredPercent}%), missed ${missedJobs.length}` +
+        ` (${noDescriptionCount} no description, ${missedJobs.length - noDescriptionCount} waiting or failed)`,
+    );
+
+    const missedCountByCompany = new Map();
+    for (const job of missedJobs) missedCountByCompany.set(job.company, (missedCountByCompany.get(job.company) ?? 0) + 1);
+    for (const [company, missedCount] of [...missedCountByCompany].sort((first, second) => second[1] - first[1])) {
+      console.log(`  └─ ${company}: ${missedCount} missed`);
+    }
+  }
+}
+
 // Runs only when started directly (node score/score-jobs.mjs), not when imported
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const scoringStartedAt = Date.now();
     const boardJobs = await loadBoardJobs();
-    await fillMissingDescriptions(boardJobs);
-    await scoreForEveryone(boardJobs);
-    await alertWellMatchedJobs(boardJobs, scoringStartedAt);
+    if (!process.argv.includes("--tally")) {
+      await fillMissingDescriptions(boardJobs);
+      await scoreForEveryone(boardJobs);
+      await alertWellMatchedJobs(boardJobs, scoringStartedAt);
+    }
+    await logScoringTally(boardJobs);
   } catch (error) {
     console.error(`Scoring failed: ${error.message}`);
     process.exitCode = 1;

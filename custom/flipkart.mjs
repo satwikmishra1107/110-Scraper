@@ -10,7 +10,9 @@ const MAX_POSTING_AGE_DAYS = 1;
 
 // The correct TurboHire frontend URL
 const FLIPKART_JOBS_URL = "https://flipkart.turbohire.co/dashboardv2?orgId=4d757ba0-3d57-448a-b82c-238ed87ac90f&type=0"; 
-const API_INTERCEPT_TARGET = "/api/careerpagev2/filteredjobs"; 
+// The page asks for the list of open job ids first, then for the details of those ids
+const JOB_IDS_API = "/api/careerpagev2/jobids";
+const JOB_DETAILS_API = "/api/careerpagev2/publicjobsbyids";
 
 const SD_KEYWORDS = [
   "software",
@@ -103,8 +105,8 @@ async function scrapeFlipkart() {
     args: ['--no-sandbox', '--disable-setuid-sandbox'] 
   });
 
-  let capturedJobs = [];
-  let reportedTotalJobs = 0;
+  const capturedJobsById = new Map(); // by id, because the details can arrive in several responses
+  let reportedTotalJobs = null;
   let apiIntercepted = false;
 
   try {
@@ -113,19 +115,25 @@ async function scrapeFlipkart() {
 
     // 1. Set up the network interceptor BEFORE navigating
     page.on('response', async (response) => {
-      // Look for the specific TurboHire API POST request
-      if (response.url().includes(API_INTERCEPT_TARGET) && response.request().method() === 'POST') {
-        try {
-          const json = await response.json();
-          if (json && json.Result) {
-            capturedJobs = json.Result;
-            reportedTotalJobs = json.Total || capturedJobs.length;
-            apiIntercepted = true;
-            log(`   ✅ Successfully intercepted TurboHire API! Found ${json.Total || capturedJobs.length} raw jobs.`);
-          }
-        } catch (e) {
-          // Ignore parse errors on pre-flight checks (OPTIONS requests)
+      if (response.request().method() !== 'POST') return;
+      const isJobIds = response.url().includes(JOB_IDS_API);
+      const isJobDetails = response.url().includes(JOB_DETAILS_API);
+      if (!isJobIds && !isJobDetails) return;
+
+      try {
+        const json = await response.json();
+        if (isJobIds && typeof json?.TotalCount === "number") {
+          reportedTotalJobs = json.TotalCount;
+          // With no open jobs there are no details to wait for
+          if (reportedTotalJobs === 0) apiIntercepted = true;
         }
+        if (isJobDetails && Array.isArray(json?.Result)) {
+          json.Result.forEach(job => capturedJobsById.set(job.JobId, job));
+          apiIntercepted = true;
+          log(`   ✅ Successfully intercepted TurboHire API! Got ${json.Result.length} raw jobs.`);
+        }
+      } catch (e) {
+        log(`   ⚠️ Could not read TurboHire response: ${e.message}`);
       }
     });
 
@@ -147,12 +155,14 @@ async function scrapeFlipkart() {
     await browser.close();
   }
 
-  if (capturedJobs.length === 0) {
+  const capturedJobs = [...capturedJobsById.values()];
+
+  if (!apiIntercepted) {
     throw new Error("Failed to intercept job data. The API might have timed out or structure changed.");
   }
 
-  // The frontend only requests the first page; warn when the API says there are more
-  if (reportedTotalJobs > capturedJobs.length) {
+  // The frontend may only request the first page; warn when the API says there are more
+  if (reportedTotalJobs !== null && reportedTotalJobs > capturedJobs.length) {
     log(`   ⚠️ API reports ${reportedTotalJobs} jobs but only ${capturedJobs.length} were captured. Later pages are being missed.`);
   }
 

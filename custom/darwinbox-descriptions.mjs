@@ -30,17 +30,18 @@ export async function addDarwinboxDescriptions(page, jobs, company) {
 
   const counts = { read: 0, notPosted: 0, failed: 0 };
   for (const job of jobsToDescribe) {
-    // Runs INSIDE Chromium; returns raw text so a Cloudflare HTML page shows up as an error, not "Unexpected token <"
-    const apiResult = await page.evaluate(async (jobId) => {
-      try {
-        const res = await fetch(`/ms/candidateapi/job/${jobId}?companyId=main`, { headers: { Accept: "application/json" } });
-        return { status: res.status, ok: res.ok, bodyText: await res.text() };
-      } catch (fetchError) {
-        return { fetchError: fetchError.message };
-      }
-    }, job.id);
-
     try {
+      // Inside the try: if Cloudflare reloads the page here, only this description is lost, not every job
+      // Runs INSIDE Chromium; returns raw text so a Cloudflare HTML page shows up as an error, not "Unexpected token <"
+      const apiResult = await page.evaluate(async (jobId) => {
+        try {
+          const res = await fetch(`/ms/candidateapi/job/${jobId}?companyId=main`, { headers: { Accept: "application/json" } });
+          return { status: res.status, ok: res.ok, bodyText: await res.text() };
+        } catch (fetchError) {
+          return { fetchError: fetchError.message };
+        }
+      }, job.id);
+
       if (!apiResult.ok) throw new Error(apiResult.fetchError || `HTTP ${apiResult.status}`);
       // `jd` is HTML with its tags escaped ("&lt;p&gt;"), so it's decoded once before the tags come off
       const escapedHtml = JSON.parse(apiResult.bodyText).message?.job?.[0]?.jd || "";

@@ -13,7 +13,6 @@ const MILLISECONDS_PER_DAY = 24 * 60 * 60 * 1000;
 const CUSTOM_SCRAPERS = [
   { file: "airtel.mjs", companies: ["Airtel (Bharti)"] },
   { file: "amazon.mjs", companies: ["Amazon"] },
-  { file: "amd.mjs", companies: ["AMD"] },
   { file: "apple.mjs", companies: ["Apple"] },
   { file: "atlassian.mjs", companies: ["Atlassian"] },
   { file: "delhivery.mjs", companies: ["Delhivery"] },
@@ -69,7 +68,7 @@ async function runOneScraper(scraperConfig, scrapedAt) {
   try {
     // Loaded here, not at the top: a broken file becomes one failed entry instead of crashing the whole runner
     const scraperModule = await import(`./${scraperConfig.file}`);
-    const { allJobs, scrapeFailed, errorMessage } = await scraperModule.main();
+    const { allJobs, scrapeFailed, errorMessage, companyErrors } = await scraperModule.main();
 
     // A job with no id can't be deduped, so it's dropped and reported instead of saved as "undefined"
     const jobsWithId = allJobs.filter((job) => job.id && job.id !== "undefined");
@@ -84,15 +83,20 @@ async function runOneScraper(scraperConfig, scrapedAt) {
     const warnings = [];
     if (jobsWithoutIdCount > 0) warnings.push(`${jobsWithoutIdCount} jobs had no id and were skipped`);
 
-    const reportEntries = scraperConfig.companies.map((company) => ({
-      company,
-      file: scraperConfig.file,
-      ok: !scrapeFailed,
-      count: jobsWithId.filter((job) => job.company === company).length,
-      error: [errorMessage, ...warnings].filter(Boolean).join(" | ") || null,
-    }));
+    const reportEntries = scraperConfig.companies.map((company) => {
+      // A file covering several companies returns companyErrors, so one failing doesn't mark the others failed
+      const companyFailed = companyErrors ? company in companyErrors : scrapeFailed;
+      const companyError = companyErrors ? companyErrors[company] : errorMessage;
+      return {
+        company,
+        file: scraperConfig.file,
+        ok: !companyFailed,
+        count: jobsWithId.filter((job) => job.company === company).length,
+        error: [companyError, ...warnings].filter(Boolean).join(" | ") || null,
+      };
+    });
 
-    // A scraper that already has the description (Uber, Meta, Airtel, Delhivery) hands it over, so scoring needn't fetch it
+    // A scraper that already has the description (Uber, Meta, Rippling, Airtel, Delhivery) hands it over, so scoring needn't fetch it
     const descriptions = jobsWithId
       .filter((job) => job.description)
       .map((job) => ({ company: job.company, job_id: job.id, description: job.description }));

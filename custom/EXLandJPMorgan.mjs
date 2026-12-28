@@ -150,8 +150,7 @@ export async function main() {
   console.log("");
 
   const allJobs = [];
-  const failedCompanies = [];
-  const failureMessages = [];
+  const companyErrors = {}; // company name → error message, only for the ones that failed
 
   for (const company of COMPANIES) {
     log(`▶ ${company.name} (${company.host}, ${company.siteNumber})`);
@@ -161,8 +160,7 @@ export async function main() {
       allJobs.push(...jobsFromThisCompany);
       log(`✅ ${company.name} done`);
     } catch (error) {
-      failedCompanies.push(company.name);
-      failureMessages.push(`${company.name}: ${error.message}`);
+      companyErrors[company.name] = error.message;
       log(`❌ ${company.name} failed: ${error.message}`);
     }
 
@@ -185,14 +183,18 @@ export async function main() {
   const secondsTaken = ((Date.now() - startTimeInMilliseconds) / 1000).toFixed(1);
   log(`Finished in ${secondsTaken} seconds`);
 
+  const failedCompanies = Object.keys(companyErrors);
   if (failedCompanies.length > 0) {
     log(`⚠️ Failed companies: ${failedCompanies.join(", ")}`);
   }
 
   // Hand the results back to whoever called main() (the common custom runner)
   const scrapeFailed = failedCompanies.length > 0;
-  const errorMessage = scrapeFailed ? failureMessages.join(" | ") : null;
-  return { allJobs, scrapeFailed, errorMessage };
+  const errorMessage = scrapeFailed
+    ? failedCompanies.map(company => `${company}: ${companyErrors[company]}`).join(" | ")
+    : null;
+  // companyErrors lets the runner mark only the company that failed, not both
+  return { allJobs, scrapeFailed, errorMessage, companyErrors };
 }
 
 // Run main() only when started directly (node custom/<file>.mjs),

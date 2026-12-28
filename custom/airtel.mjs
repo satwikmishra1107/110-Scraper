@@ -10,6 +10,9 @@ puppeteer.use(StealthPlugin());
 const JOBS_PER_PAGE = 50;
 // Safety cap only: pagination normally ends when every job the API counts has been read
 const MAX_PAGES_TO_FETCH = 100;
+const REQUEST_TIMEOUT_MS = 20000;
+const MAX_FETCH_ATTEMPTS = 3;
+const RETRY_DELAY_MS = 5000;
 
 // The frontend URL we visit to clear Cloudflare. Airtel itself, not "bhartifoundation" (the charity's board)
 const AIRTEL_CAREERS_URL = "https://airtel.darwinbox.in/ms/candidate/careers";
@@ -73,6 +76,64 @@ function getDaysSincePosted(timestampSeconds, currentTimeInMilliseconds) {
   return Math.floor((currentTimeInMilliseconds - postedDate.getTime()) / MILLISECONDS_IN_ONE_DAY);
 }
 
+// ---------- Fetching ----------
+// Visit the frontend page. Wait for network to settle so Cloudflare cookies are set.
+async function openCareersPage(page) {
+  await page.goto(AIRTEL_CAREERS_URL, { waitUntil: 'networkidle2', timeout: 45000 })
+    .catch(e => log(`   ⚠️ goto warning: ${e.message}`));
+}
+
+async function fetchJobsPage(page, pageNumber) {
+  // Runs INSIDE the Chromium browser context. Returns raw text, so an HTML page from Cloudflare
+  // is reported with its status and title instead of "Unexpected token <"
+  const apiResult = await page.evaluate(async (apiEndpoint, requestedPage, limitAmount, timeoutMs) => {
+    try {
+      const res = await fetch(apiEndpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Requested-With": "XMLHttpRequest"
+        },
+        body: JSON.stringify({
+          companyId: "main",
+          page: requestedPage,
+          sort_option: "new",
+          limit: limitAmount
+        }),
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      return { status: res.status, ok: res.ok, bodyText: await res.text() };
+    } catch (e) {
+      return { fetchError: e.message };
+    }
+  }, API_URL, pageNumber, JOBS_PER_PAGE, REQUEST_TIMEOUT_MS);
+
+  if (apiResult.fetchError) throw new Error(`In-browser fetch failed: ${apiResult.fetchError}`);
+  try {
+    if (apiResult.ok) return JSON.parse(apiResult.bodyText);
+  } catch {
+    // Not JSON: reported below
+  }
+  const pageTitle = apiResult.bodyText.match(/<title>([^<]*)<\/title>/i)?.[1]?.trim();
+  const preview = pageTitle || apiResult.bodyText.replace(/\s+/g, " ").slice(0, 200);
+  throw new Error(`HTTP ${apiResult.status} instead of job data on page ${pageNumber}: ${preview}`);
+}
+
+// Cloudflare's check sometimes finishes late: it reloads the page mid-request, or answers with HTML.
+// Waiting and opening the careers page again gives it another chance to clear
+async function fetchJobsPageWithRetry(page, pageNumber) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fetchJobsPage(page, pageNumber);
+    } catch (error) {
+      if (attempt >= MAX_FETCH_ATTEMPTS) throw error;
+      log(`   ⚠️ Attempt ${attempt} failed (${error.message}). Reopening the careers page...`);
+      await delay(RETRY_DELAY_MS);
+      await openCareersPage(page);
+    }
+  }
+}
+
 // ---------- Scraper Logic ----------
 async function scrapeAirtel() {
   const currentTime = Date.now();
@@ -94,39 +155,13 @@ async function scrapeAirtel() {
 
     log(`   Navigating to Airtel (Bharti) careers page...`);
     
-    // Visit the frontend page. Wait for network to settle so Cloudflare cookies are set.
-    await page.goto(AIRTEL_CAREERS_URL, { waitUntil: 'networkidle2', timeout: 45000 })
-      .catch(e => log(`   ⚠️ goto warning: ${e.message}`));
+    await openCareersPage(page);
 
     // Now that we are cleared by Cloudflare, we run a loop to fetch jobs directly inside the browser!
     for (let pageNum = 1; pageNum <= MAX_PAGES_TO_FETCH; pageNum++) {
       log(`   Fetching page ${pageNum} via in-browser API request...`);
 
-      // Execute the fetch request INSIDE the Chromium browser context
-      const jsonResponse = await page.evaluate(async (apiEndpoint, pageNumber, limitAmount) => {
-        try {
-          const res = await fetch(apiEndpoint, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "X-Requested-With": "XMLHttpRequest"
-            },
-            body: JSON.stringify({
-              companyId: "main",
-              page: pageNumber,
-              sort_option: "new",
-              limit: limitAmount
-            })
-          });
-          return await res.json();
-        } catch (e) {
-          return { error: e.message };
-        }
-      }, API_URL, pageNum, JOBS_PER_PAGE);
-
-      if (jsonResponse.error) {
-        throw new Error(`In-browser fetch failed: ${jsonResponse.error}`);
-      }
+      const jsonResponse = await fetchJobsPageWithRetry(page, pageNum);
 
       // A missing data array means the API shape changed; fail loudly instead of reporting 0 jobs
       if (!Array.isArray(jsonResponse.data)) {

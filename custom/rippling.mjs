@@ -1,14 +1,30 @@
 // custom/rippling.mjs | run: node custom/rippling.mjs
 import { pathToFileURL } from "node:url";
+import puppeteer from "puppeteer-extra";
+import StealthPlugin from "puppeteer-extra-plugin-stealth";
+import { htmlToText } from "../score/descriptions.mjs";
+import { loadJobIdsWithDescription } from "../store.mjs";
+
+puppeteer.use(StealthPlugin());
 
 // ---------- Settings ----------
-const JOBS_PER_PAGE = 100; // the largest page size the API accepts
-// Safety cap only: pagination normally ends at the API's own totalPages
+const ENTRIES_PER_PAGE = 100;
+// Safety cap only: pagination normally ends at the index's own page count
 const MAX_PAGES_TO_FETCH = 50;
 const REQUEST_TIMEOUT_MS = 15000;
+// Descriptions need one page visit per job, so only jobs without one yet are opened, at most this many a run
+const MAX_DESCRIPTIONS_PER_RUN = 40;
+const MAX_DESCRIPTION_FAILURES_IN_A_ROW = 3;
+const MAX_DESCRIPTION_CHARS = 20_000; // same cap as score/descriptions.mjs
 
-// Rippling's own ATS board API (the one ats.rippling.com/rippling/jobs loads)
-const URL = "https://ats.rippling.com/api/v2/board/rippling/jobs";
+// The Algolia search index behind www.rippling.com/careers/open-roles (the old ats.rippling.com board redirects there,
+// and its API is behind Cloudflare). The key is the public search-only one the page sends from every visitor's browser
+const SEARCH_URL = "https://6fnax3tbef-dsn.algolia.net/1/indexes/careers_en-US_production/query";
+const SEARCH_HEADERS = {
+  "X-Algolia-Application-Id": "6FNAX3TBEF",
+  "X-Algolia-API-Key": "416caa4690f002ff6fe4a2097623640b",
+};
+const JOB_PAGE_URL = "https://ats.rippling.com/rippling/jobs";
 
 const SD_KEYWORDS = [
   "software",
@@ -56,78 +72,134 @@ function getIndiaLocations(job) {
   return (job.locations || []).filter(location => location.countryCode === "IN");
 }
 
+// ---------- Descriptions ----------
+// The job page carries the full posting as JSON. Cloudflare blocks plain fetch there, so it's read in the browser
+async function readJobDescription(page, jobId) {
+  await page.goto(`${JOB_PAGE_URL}/${jobId}`, { waitUntil: "domcontentloaded", timeout: 30000 });
+  const pageDataText = await page.evaluate(() => document.getElementById("__NEXT_DATA__")?.textContent);
+  if (!pageDataText) throw new Error(`no job data on the page ("${await page.title()}")`);
+
+  // description.company is skipped, it's the same for every job
+  const description = htmlToText(JSON.parse(pageDataText).props?.pageProps?.apiData?.jobPost?.description?.role);
+  if (!description) throw new Error("the job page has no description");
+  return description.slice(0, MAX_DESCRIPTION_CHARS);
+}
+
+// Opens the pages of jobs that have no saved description yet and sets job.description on them.
+// Nothing here is fatal: the jobs are still saved, and missing descriptions are tried again next run
+async function addDescriptions(jobs) {
+  let describedJobIds = new Set();
+  try {
+    describedJobIds = await loadJobIdsWithDescription("Rippling");
+  } catch (error) {
+    // Without the list every job looks new; the per-run cap keeps that bounded
+    log(`   ⚠️ ${error.message}`);
+  }
+
+  const jobsWithoutDescription = jobs.filter(job => !describedJobIds.has(job.id));
+  const jobsToDescribe = jobsWithoutDescription.slice(0, MAX_DESCRIPTIONS_PER_RUN);
+  log(`   Reading descriptions for ${jobsToDescribe.length} of ${jobsWithoutDescription.length} jobs without one...`);
+  if (jobsToDescribe.length === 0) return;
+
+  let browser;
+  let readCount = 0;
+  let failuresInARow = 0;
+  try {
+    browser = await puppeteer.launch({ headless: "new", args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+    const page = await browser.newPage();
+    for (const job of jobsToDescribe) {
+      try {
+        job.description = await readJobDescription(page, job.id);
+        readCount++;
+        failuresInARow = 0;
+      } catch (error) {
+        log(`   ⚠️ No description for "${job.title}": ${error.message}`);
+        if (++failuresInARow >= MAX_DESCRIPTION_FAILURES_IN_A_ROW) {
+          log(`   ⚠️ ${failuresInARow} failures in a row, probably blocked. Leaving the rest for next run.`);
+          break;
+        }
+      }
+      await delay(500);
+    }
+  } catch (error) {
+    log(`   ⚠️ Descriptions stopped: ${error.message}`);
+  } finally {
+    await browser?.close();
+  }
+  log(`   Descriptions: read ${readCount} of ${jobsToDescribe.length}`);
+}
+
 // ---------- Scraper Logic ----------
 async function scrapeRippling() {
-  const matchingJobs = [];
-  const skipCounts = { notSoftware: 0, notIndia: 0 };
-  let totalJobsChecked = 0;
-  let totalJobsInAPI = null;
+  const jobsById = new Map();
+  let entriesRead = 0;
+  let totalEntries = null;
 
   for (let pageNumber = 0; pageNumber < MAX_PAGES_TO_FETCH; pageNumber++) {
     log(`   Fetching page ${pageNumber + 1}...`);
 
-    const response = await fetch(`${URL}?page=${pageNumber}&pageSize=${JOBS_PER_PAGE}`, {
-      headers: {
-        "Accept": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-      },
+    const response = await fetch(SEARCH_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...SEARCH_HEADERS },
+      body: JSON.stringify({ query: "", hitsPerPage: ENTRIES_PER_PAGE, page: pageNumber }),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
 
-    if (!response.ok) throw new Error(`HTTP ${response.status} while fetching Rippling API page ${pageNumber + 1}`);
+    if (!response.ok) throw new Error(`HTTP ${response.status} while fetching Rippling search page ${pageNumber + 1}`);
 
     const data = await response.json();
-    // A missing items array means the API shape changed; fail loudly instead of reporting 0 jobs
-    if (!Array.isArray(data.items)) {
-      throw new Error(`Unexpected API response on page ${pageNumber + 1}: no items array`);
+    // A missing hits array means the API shape changed; fail loudly instead of reporting 0 jobs
+    if (!Array.isArray(data.hits)) {
+      throw new Error(`Unexpected API response on page ${pageNumber + 1}: no hits array`);
     }
-    const jobs = data.items;
+    totalEntries ??= data.nbHits ?? null;
+    entriesRead += data.hits.length;
+    log(`   Page ${pageNumber + 1} returned ${data.hits.length} entries`);
 
-    if (pageNumber === 0) {
-      totalJobsInAPI = data.totalItems ?? null;
-      log(`   API reports ${totalJobsInAPI ?? "?"} total jobs globally`);
-    }
-    log(`   Page ${pageNumber + 1} returned ${jobs.length} jobs`);
-
-    if (jobs.length === 0) break;
-
-    for (const job of jobs) {
-      totalJobsChecked++;
-
-      const indiaLocations = getIndiaLocations(job);
-      if (indiaLocations.length === 0) {
-        skipCounts.notIndia++;
-        continue;
-      }
-
-      const department = job.department?.name;
-      if (!isSoftwareJob(job.name, department)) {
-        skipCounts.notSoftware++;
-        continue;
-      }
-
-      matchingJobs.push({
-        id: String(job.id),
-        company: "Rippling",
-        title: job.name.trim(),
-        department: department || "N/A",
-        location: indiaLocations.map(location => location.name).join(" | "),
-        daysSincePosted: null, // the board API has no posting date
-        url: job.url
-      });
+    // A job open in several places has one entry per location, so entries are merged by job id
+    for (const entry of data.hits) {
+      const job = jobsById.get(entry.jobId) ?? { entry, indiaLocations: new Set() };
+      getIndiaLocations(entry).forEach(location => job.indiaLocations.add(location.name));
+      jobsById.set(entry.jobId, job);
     }
 
-    // Every page is read: stop at the API's last page
-    if (data.totalPages !== undefined && pageNumber + 1 >= data.totalPages) break;
-
+    if (data.hits.length === 0 || pageNumber + 1 >= data.nbPages) break;
     await delay(500);
   }
 
-  log(`   Checked ${totalJobsChecked} jobs in total`);
-  // Fewer jobs than the API counted means pages were missed (e.g. hit MAX_PAGES_TO_FETCH); say so
-  if (totalJobsInAPI !== null && totalJobsChecked < totalJobsInAPI) {
-    log(`   ⚠️ Only ${totalJobsChecked} of ${totalJobsInAPI} jobs were read`);
+  // Rippling always has openings: an empty index means this source moved again
+  if (jobsById.size === 0) throw new Error("Rippling search returned no jobs at all");
+  // Fewer entries than the index counted means pages were missed; say so
+  if (totalEntries !== null && entriesRead < totalEntries) {
+    log(`   ⚠️ Only ${entriesRead} of ${totalEntries} entries were read`);
   }
+
+  const matchingJobs = [];
+  const skipCounts = { notSoftware: 0, notIndia: 0 };
+  for (const [jobId, { entry, indiaLocations }] of jobsById) {
+    if (indiaLocations.size === 0) {
+      skipCounts.notIndia++;
+      continue;
+    }
+    const department = entry.departmentName;
+    if (!isSoftwareJob(entry.name, department)) {
+      skipCounts.notSoftware++;
+      continue;
+    }
+    matchingJobs.push({
+      id: String(jobId),
+      company: "Rippling",
+      title: entry.name.trim(),
+      department: department || "N/A",
+      location: [...indiaLocations].join(" | "),
+      daysSincePosted: null, // the search index has no posting date
+      url: entry.url
+    });
+  }
+
+  await addDescriptions(matchingJobs);
+
+  log(`   Checked ${jobsById.size} jobs in total`);
   log(`   Skipped: ${skipCounts.notSoftware} not software, ${skipCounts.notIndia} not India`);
   log(`   Kept: ${matchingJobs.length}`);
 

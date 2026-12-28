@@ -1,6 +1,6 @@
 // score/descriptions.mjs — a job's full description, read from its platform's public API.
 // The five ATS platforms, plus every custom site (custom/*.mjs). Most are fetched here; the ones behind Cloudflare
-// or a browser-only page (Uber, Meta, Airtel, Delhivery) are read by their scrapers instead (see savedByScraper).
+// or a browser-only page (Uber, Meta, Rippling, Airtel, Delhivery) are read by their scrapers instead (see savedByScraper).
 import { fetchJson, loadCompanies } from "../ats-common.mjs";
 
 const MAX_DESCRIPTION_CHARS = 20_000; // a few very long postings repeat the same boilerplate; this is plenty
@@ -357,22 +357,18 @@ const CUSTOM_DESCRIPTION_FETCHERS = {
 
   Qualcomm: eightfoldPcsx("careers.qualcomm.com", "qualcomm.com"),
 
-  // description.company is skipped, it's the same for every job
-  async Rippling(job) {
-    const data = await fetchFromSite(`https://ats.rippling.com/api/v2/board/rippling/jobs/${job.job_id}`);
-    return htmlToText(data.description?.role);
-  },
-
   // Nothing to fetch for these: the scraper reads the description itself and run-all.mjs saves it. Listed so
   // their jobs count as scorable; only reached if that save hasn't happened yet (or the job has no description posted).
   // Uber: Cloudflare blocks Node's fetch on jobs.uber.com, and the search API already includes the description.
   // Meta: the job page answers plain fetch with HTTP 400, so custom/meta.mjs opens it in its browser.
+  // Rippling: Cloudflare blocks plain fetch on the job page, so custom/rippling.mjs opens it in its browser.
   // Airtel, Delhivery: Darwinbox sits behind Cloudflare; see custom/darwinbox-descriptions.mjs.
   // Nike: Akamai blocks plain fetch, and the job list already includes the description. (Nike jobs that
   // workday.mjs saved first have source "workday" and use the Workday fetcher above.)
   Nike: savedByScraper("nike.mjs"),
   Uber: savedByScraper("uber.mjs"),
   Meta: savedByScraper("meta.mjs"),
+  Rippling: savedByScraper("rippling.mjs"),
   "Airtel (Bharti)": savedByScraper("airtel.mjs"),
   Delhivery: savedByScraper("delhivery.mjs"),
 };
